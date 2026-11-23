@@ -5,6 +5,7 @@ import stat
 import tempfile
 import time
 import unittest
+import uuid
 
 from support import bus, dispatcher, get_json, post, sign
 
@@ -140,6 +141,127 @@ class DispatcherTests(unittest.TestCase):
                     depth += 1 if line == "start" else -1
                     peak = max(peak, depth)
                 self.assertEqual(peak, 1, f"two turns for gamma overlapped: {open(log).read()!r}")
+
+    def _order_run(self, **over):
+        """Run order of three mentions for one profile, one worker.
+
+        Deterministic queueing, not a sleep race: post the first mention, wait until its
+        turn has actually STARTED (the stub's log line), then post the other two while it
+        is still running. The stub logs the PROMPT ($4) — $2 is the profile — so the log
+        is the turn order and not three identical lines.
+        """
+        # unique per call: an append-only log reused by two tests in the same class tmp
+        # makes the second test read the first one's order (measured: the newest-first
+        # test passed alone and read the fifo test's log in the full suite)
+        tag = uuid.uuid4().hex[:8]
+        count = os.path.join(self.tmp, f"order-{tag}.txt")
+        stub = os.path.join(self.tmp, f"order-stub-{tag}.sh")
+        with open(stub, "w") as fh:
+            fh.write("#!/bin/sh\n"
+                     'echo "$4" >> "$STUB_COUNT"\n'
+                     'sleep "${STUB_SLEEP:-0}"\n'
+                     'echo "stub answer for $4"\n')
+        os.chmod(stub, os.stat(stub).st_mode | stat.S_IEXEC)
+        env = dict(WAKE_ALLOW="ord", WAKE_BIN=stub, WAKE_MAX_CONCURRENCY="1",
+                   WAKE_MAX_QUEUE="10", STUB_COUNT=count, STUB_SLEEP="2.5")
+        env.update(over)
+
+        def lines():
+            if not os.path.exists(count):
+                return []
+            return [int(w) for w in open(count).read().split() if w.isdigit()]
+
+        with bus(AGENT_CHAT_RATE_PER_MIN="600", AGENT_CHAT_RATE_BURST="1000") as (b2, _t, _s):
+            with dispatcher(b2, **env) as (d2, _svc2):
+                st, body = post(d2 + "/wake/ord",
+                                {"from": "t", "topic": "wake",
+                                 "text": "@ord job 3001", "message_id": 3001})
+                self.assertEqual(st, 200, body)
+                self.assertTrue(wait_for(lambda: len(lines()) >= 1, timeout=10),
+                                "the first turn never started")
+                for i in (3002, 3003):
+                    st, body = post(d2 + "/wake/ord",
+                                    {"from": "t", "topic": "wake",
+                                     "text": f"@ord job {i}", "message_id": i})
+                    self.assertEqual(st, 200, body)
+                    time.sleep(0.15)
+                self.assertTrue(wait_for(lambda: len(lines()) >= 3, timeout=25),
+                                f"three ordered mentions never ran: {lines()!r}")
+                return lines()
+
+    def test_ordering_is_newest_first(self):
+        """A fresh steer must not sit behind an older mention.
+
+        Measured cost this fixes: a room this busy re-wakes a profile with a newer,
+        more actionable mention while an hour-old one is still queued, and the old
+        one runs first (5 stale-wake discharges went out ahead of a named ship on
+        2026-11-23). Within a tier the newest seq must run first. The first wake
+        can start before the others are enqueued, so the assertion is on the two
+        that were actually queued.
+        """
+        raw = self._order_run(WAKE_ORDER="newest")
+        order = list(dict.fromkeys(raw))      # a retried mention may appear twice
+        self.assertEqual(sorted(order), [3001, 3002, 3003], raw)
+        self.assertLess(order.index(3003), order.index(3002),
+                        f"oldest-first came back: {raw}")
+
+    def test_ordering_fifo_is_still_selectable(self):
+        """WAKE_ORDER=fifo restores oldest-first without editing code (rollback arm)."""
+        raw = self._order_run(WAKE_ORDER="fifo")
+        order = list(dict.fromkeys(raw))
+        self.assertEqual(sorted(order), [3001, 3002, 3003], raw)
+        self.assertLess(order.index(3002), order.index(3003),
+                        f"fifo did not restore oldest-first: {raw}")
+
+    def _spill_pair_run(self, **over):
+        """Seed one stale and one fresh spill record; return (health, run log)."""
+        tag = uuid.uuid4().hex[:8]
+        spill = os.path.join(self.tmp, f"spill-{tag}.jsonl")
+        count = os.path.join(self.tmp, f"spillcount-{tag}.txt")
+        stub = os.path.join(self.tmp, f"spillstub-{tag}.sh")
+        with open(stub, "w") as fh:
+            fh.write("#!/bin/sh\n"
+                     'echo "$4" >> "$STUB_COUNT"\n'
+                     'echo "stub answer for $4"\n')
+        os.chmod(stub, os.stat(stub).st_mode | stat.S_IEXEC)
+        now = time.time()
+        with open(spill, "w") as fh:
+            fh.write(json.dumps({"profile": "sp", "attempts": 0, "enqueued_ts": now - 3600,
+                                 "payload": {"from": "t", "topic": "wake",
+                                             "text": "@sp hour-old ask", "message_id": 4001}}) + "\n")
+            fh.write(json.dumps({"profile": "sp", "attempts": 0, "enqueued_ts": now,
+                                 "payload": {"from": "t", "topic": "wake",
+                                             "text": "@sp fresh ask", "message_id": 4002}}) + "\n")
+        env = dict(WAKE_ALLOW="sp", WAKE_BIN=stub, WAKE_MAX_CONCURRENCY="1",
+                   WAKE_MAX_QUEUE="10", STUB_COUNT=count,
+                   WAKE_MAX_AGE="60", WAKE_SPILL=spill)
+        env.update(over)
+        with bus(AGENT_CHAT_RATE_PER_MIN="600", AGENT_CHAT_RATE_BURST="1000") as (b2, _t, _s):
+            with dispatcher(b2, **env) as (d2, _svc2):
+                health = get_json(d2 + "/health")
+                wait_for(lambda: os.path.exists(count) and
+                         open(count).read().count("ask") >= 1, timeout=10)
+                time.sleep(0.5)
+                run = open(count).read() if os.path.exists(count) else ""
+                return health, run
+
+    def test_stale_spill_record_is_dropped_not_replayed(self):
+        """A restart must not replay an ask the room moved past.
+
+        Measured 2026-11-23: the live spill held 122 records, median age 5.5 h, oldest
+        17 h, and every restart re-queued the lot — a restart became a storm of turns over
+        superseded mentions. WAKE_MAX_AGE drops the old ones loudly (id + age + text head
+        in the journal) and still runs the fresh one, which is the discriminating arm.
+        """
+        health, run = self._spill_pair_run()
+        self.assertGreaterEqual(health.get("dropped_stale", 0), 1, health)
+        self.assertIn("fresh ask", run)
+        self.assertNotIn("hour-old ask", run)
+
+    def test_age_cap_disabled_keeps_everything(self):
+        """WAKE_MAX_AGE=0 restores replay-everything (rollback arm for the drop)."""
+        health, run = self._spill_pair_run(WAKE_MAX_AGE="0")
+        self.assertEqual(health.get("dropped_stale", 0), 0, health)
 
     def test_full_queue_spills_instead_of_refusing(self):
         """A full queue is a spill, not a 429: the bus never retries a refused wake.

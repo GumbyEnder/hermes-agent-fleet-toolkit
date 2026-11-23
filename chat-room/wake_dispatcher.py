@@ -151,7 +151,20 @@ DEDUPE_TTL = int(os.environ.get("WAKE_DEDUPE_TTL", "600"))
 RETRY_MAX = max(0, int(os.environ.get("WAKE_RETRY_MAX", "2")))
 
 START = time.time()
-_work = queue.Queue(maxsize=MAX_QUEUE)
+# Ordering: a steer is worth more than a discharge. Wakes are served NEWEST FIRST so a
+# fresh mention cannot sit behind an hour-old one, and a record already older than
+# WAKE_STALE_AFTER at enqueue time drops to a back tier so stale turns run only when
+# nothing fresh is queued (they still run — nothing is silently dropped here; the
+# answered-collapse at the choke point is what removes a wake outright).
+# WAKE_ORDER=fifo restores the old oldest-first behaviour without a code change.
+WAKE_ORDER = os.environ.get("WAKE_ORDER", "newest").strip().lower()
+WAKE_STALE_AFTER = max(0, int(os.environ.get("WAKE_STALE_AFTER", "900")))
+# A mention nobody answered inside this window is dropped instead of replayed. Measured
+# 2026-11-23: the spill held 122 records, median age 5.5 h, oldest 17 h (96 for one
+# profile), and every restart re-queued the lot — a restart became a storm of turns over
+# asks the room had already moved past. 0 disables the drop (every record is replayed).
+WAKE_MAX_AGE = max(0, int(os.environ.get("WAKE_MAX_AGE", "3600")))
+_work = queue.PriorityQueue(maxsize=MAX_QUEUE)
 _lock = threading.Lock()
 _seen = {}              # dedupe key -> first-seen ts
 _gates = {}             # profile -> Lock (one concurrent turn per profile)
@@ -165,6 +178,7 @@ _retried = 0
 _abandoned = 0
 _skipped_answered = 0
 _answered_in_room = 0   # no captured reply, but the room already holds one
+_dropped_stale = 0      # older than WAKE_MAX_AGE when replayed: dropped, logged, not run
 _gate_busy = 0
 _inqueue = set()        # seqs currently in _work (one copy each)
 
@@ -339,6 +353,26 @@ def _spill_retry(seq, profile, payload):
     return True
 
 
+def _work_key(payload, seq):
+    """Queue priority. tier 0 = fresh, 1 = already stale at enqueue; within a tier the
+    newest seq goes first when WAKE_ORDER=newest, the oldest when it is fifo."""
+    tier = 0
+    ts = payload.get("mention_ts")
+    if WAKE_STALE_AFTER and isinstance(ts, (int, float)):
+        if time.time() - float(ts) > WAKE_STALE_AFTER:
+            tier = 1
+    return (tier, seq if WAKE_ORDER != "newest" else -seq)
+
+
+def _put_work(profile, payload, seq):
+    _work.put_nowait((_work_key(payload, seq), profile, payload, seq))
+
+
+def _get_work():
+    _key, profile, payload, seq = _work.get()
+    return profile, payload, seq
+
+
 def _enqueue(profile, payload, seq):
     """Put a record on the work queue, or hold it for the pump when the queue is full.
 
@@ -363,7 +397,7 @@ def _enqueue(profile, payload, seq):
         if seq in _inqueue:
             return True
         try:
-            _work.put_nowait((profile, payload, seq))
+            _put_work(profile, payload, seq)
         except queue.Full:
             pass
         else:
@@ -394,7 +428,7 @@ def _pump_loop():
                         _overflow.pop(0)
                         continue
                     try:
-                        _work.put_nowait((rec["profile"], rec["payload"], seq))
+                        _put_work(rec["profile"], rec["payload"], seq)
                     except queue.Full:
                         break
                     _inqueue.add(seq)
@@ -479,6 +513,22 @@ def _park_loop():
                 live = [s for s in seqs if s in _pending]
             for dead in set(seqs) - set(live):
                 _park_forget(dead)
+            keep = []
+            for s in live:
+                with _spill_lock:
+                    pend = _pending.get(s)
+                if pend is None:
+                    _park_forget(s)
+                    continue
+                age = _too_old(pend.get("enqueued_ts"))
+                if age is not None:
+                    _spill_drop(s)
+                    _park_forget(s)
+                    _drop_stale(pend["profile"], pend["payload"],
+                                pend.get("enqueued_ts"), age, where="park")
+                else:
+                    keep.append(s)
+            live = keep
             if not live:
                 continue
             gate = _gate_for(profile)
@@ -559,6 +609,28 @@ def _spill_load():
         oldest_enqueued_ts=(round(oldest, 3) if oldest else None),
         oldest_age_s=(round(time.time() - oldest, 1) if oldest else None))
     return out
+
+
+def _too_old(enqueued_ts):
+    """Seconds past WAKE_MAX_AGE, or None when the record is still worth a turn."""
+    if not WAKE_MAX_AGE:
+        return None
+    try:
+        age = time.time() - float(enqueued_ts)
+    except (TypeError, ValueError):
+        return None
+    return age if age > WAKE_MAX_AGE else None
+
+
+def _drop_stale(profile, payload, enqueued_ts, age, where):
+    """A replay of an ask the room moved past. Dropped loudly: id, age and text head are
+    logged so the mention is still traceable from the journal after the spill forgets it."""
+    global _dropped_stale
+    with _lock:
+        _dropped_stale += 1
+    log(evt="wake_drop_stale", where=where, profile=profile,
+        message_id=payload.get("message_id"), age_s=round(age, 1),
+        max_age_s=WAKE_MAX_AGE, text_head=str(payload.get("text", ""))[:120])
 
 
 def _already_answered(profile, message_id):
@@ -1006,7 +1078,7 @@ def _retry_after_turn(profile, mid, out):
 def _worker():
     global _active, _rejected_full, _skipped_answered, _gate_busy, _answered_in_room
     while True:
-        profile, payload, seq = _work.get()
+        profile, payload, seq = _get_work()
         with _lock:
             _inqueue.discard(seq)
         gate = _gate_for(profile)
@@ -1179,6 +1251,7 @@ class H(BaseHTTPRequestHandler):
                     "max_concurrency": MAX_CONC, "max_queue": MAX_QUEUE,
                     "done": _done, "failed": _failed, "deduped": _deduped,
                     "rejected_full": _rejected_full,
+                    "dropped_stale": _dropped_stale,
                     "draining": _draining,
                     "spilled": len(pend),
                     # HELD, not rejected: records on disk waiting for a queue
@@ -1296,6 +1369,10 @@ def main():
             with _lock:
                 _skipped_answered += 1
             log(evt="spill_skip_answered", profile=profile, message_id=mid)
+            continue
+        age = _too_old(enqueued_ts)
+        if age is not None:
+            _drop_stale(profile, payload, enqueued_ts, age, where="resume")
             continue
         seq = _spill_add(profile, payload, attempts, enqueued_ts)
         if seq is None:
