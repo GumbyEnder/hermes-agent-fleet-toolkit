@@ -601,3 +601,37 @@ That is the alias in the open: with `FAN_OPEN` not armed, `opens` *was* `open_pe
   master while the arm runs: master's blob must stay byte-identical to the blob the
   running units were started from, or every `git hash-object` provenance check in
   this document stops meaning anything mid-measurement.
+
+## An unlinked sidecar reports as `disk I/O error` at the `journal_mode` pragma, never as a missing file
+
+**Rule: when every request dies with `sqlite3.OperationalError: disk I/O error` at `db()`'s
+`conn.execute("PRAGMA journal_mode=WAL")` while the unit is still `active` on an unchanged
+`MainPID`, census `/proc/<pid>/fd` for `(deleted)` sidecars before touching anything else.**
+
+Measured 2026-11-26 19:21 ET: `fd10 -> room.db-shm (deleted) 32,768 B md5 ec90293a`,
+`fd12/fd14/fd19 -> room.db-wal (deleted) 0 B`, while the *path* held a **fresh 0 B `-wal` in a new
+inode and no `-shm` at all**. A new connection was therefore handed a WAL-index that did not match
+the file, and the pragma failed before any statement ran. The already-open connections kept serving,
+so the symptom is "the API went quiet" — `curl` returns `http=000` in ~1 ms, and `status`,
+`ActiveEnterTimestamp` and `NRestarts` all look healthy. Nothing in the error string says "unlinked",
+which is why the fd census is the first measurement, not the last.
+
+Consequences for the recovery, in order:
+
+- **Answer the loss question from the fd sizes, not from the error.** All three deleted `-wal` fds
+  were 0 B and the prior janitor tick had logged `checkpoint-pre: busy=0 log=13 folded=13` ->
+  `checkpoint: moved=13 wal=0`, so the restart cost no rows (`max_id`/`messages` read 9913/7777 both
+  before and after). A deleted `-wal` fd with **nonzero** size is the arm where the bytes must be
+  copied out of `/proc/<pid>/fd/N` *before* the stop — that is the only irreplaceable artifact here.
+- **The restart is the repair and its form matters:** `systemctl --user restart
+  hermes-agent-chat-bus`, never a kill by script name (the unit is `Restart=on-failure` and a SIGTERM
+  exit is 0, so a "cleanup" kill leaves the room down).
+- **A restart that restores service is not evidence the cause is gone.** This class fired three
+  times in one day (13:16:37, 13:18:43, 19:21:44 ET), tracking the `:18:5x` backup slot and the
+  `:19:44` janitor tick. Name the unlinking actor next; the prime suspect is the close path that
+  unlinks iff it is the last connection and the fold completed — a race under pooled connections,
+  not a guarantee.
+- **Do not rule out your own probe.** In that incident the fault surfaced within a second of a
+  `mode=ro` `integrity_check`, and a `mode=ro` read in place materializes a 0 B `-wal` plus a
+  32,768 B `-shm` beside the file (see the materialization rules above). Read the fds before and
+  after any probe you run near the DB, or the instrument is a candidate cause.
