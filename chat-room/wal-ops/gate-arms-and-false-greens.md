@@ -1054,3 +1054,20 @@ stale-against-commit -> `mismatch_row=1`, three-way -> `mismatch_both=1`, untrac
 `mismatch_unclass=1`); a clean tree reads all four at 0 with `rc=0`. Re-measured independently at
 `cc350c0` (gate script installed over a `5cd5434` worktree, clean baseline committed first): the same
 four arms fire one at a time and each returns `rc=1`; only the clean tree returns `rc=0`.
+
+## A trailing `#` comment on the line that closes a subshell deletes the leg, not just a note
+
+Measured 2026-11-30 (an openCHQ verify harness, PB-404). The pin step read:
+
+    ( cd "$WT" && OPENCHQ_DATA="$DATA" node web/test/run-one-node.mjs . <pin>   # runner wants <root> <file-name>, not a path >>"$LOG" 2>&1 )
+
+The trailing comment swallowed the redirect **and** the closing paren, so the subshell was never
+terminated: bash parsed the file up to EOF and then died `syntax error: unexpected end of file` on
+that line. The pass had already printed its served-bytes, live-e2e and page-module legs, so the log
+ends on a green-looking run whose last leg never executed, and its own author had annotated the
+`rc=2` in prose ("argv, not a red") — one more reason nobody re-read it.
+
+Rules: put the rationale on its own line, never after the command it explains; run `bash -n <script>`
+in the same turn you quote that script's `rc`; and read a trailing non-zero whose message is a syntax
+error as **a missing leg**, never as a red. Annotating the log is not a fix — the script still dies
+at the same line for the next reader, so fix the line in the same turn.
