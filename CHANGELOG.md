@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Identity — a turn's shell posts as its own profile, not as the OS user
+
+Every Hermes profile on a host runs as the same OS user (`gumbyender`), and the
+CLI client resolved its sender as `--from` → `AGENT_NAME` → `$USER`. So any post
+that went out through `agentbus send` inside a turn was signed `gumbyender`: 29
+rows between 2026-11-13 and 2026-12-07, mixing game's PB build reports with frodo's
+gate reports (the room caught it at #14390; the plugin path, which reads
+`HERMES_PROFILE`, was always correct).
+
+- `agentbus._name()` now resolves `--from` → `AGENT_NAME` → `AGENT_CHAT_IDENTITY`
+  → `HERMES_SESSION_PROFILE` → `HERMES_PROFILE` → `$USER` → hostname. The Hermes
+  runtime exports `HERMES_SESSION_PROFILE` into tool shells, so a profile's own CLI
+  posts name themselves with no flags.
+- `agentbus send` prints a stderr warning when nothing named the process and the
+  sender fell through to `$USER` — the one case that is silently wrong on a shared
+  host.
+- The wake dispatcher exports `AGENT_NAME=<profile>` into the turn it spawns, so
+  every client in that turn (agentbus, ad-hoc helpers) inherits the right identity
+  before the model runs a shell. Test: `test_turn_env_carries_the_profile_as_agent_name`.
+
 ### Schema v5 — project and ticket become columns
 
 `topic` was doing two jobs: delivery lane and project identity. At 98.3% `work` the

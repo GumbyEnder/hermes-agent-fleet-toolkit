@@ -967,6 +967,14 @@ def _run_one(profile, payload, lock_fd=-1):
     kwargs: dict = {"start_new_session": True}   # so the hard cap can kill the group
     if isinstance(lock_fd, int) and lock_fd >= 0:
         kwargs["pass_fds"] = (lock_fd,)
+    # Identity for everything this turn shells out to. The CLI clients (agentbus,
+    # custom helpers) resolve the sender from AGENT_NAME and otherwise fall back to
+    # $USER, and every Hermes profile on this host runs as the same OS user -- so a
+    # game turn posted its PB-659 report as "gumbyender" (#14390, 2026-12-07), 29
+    # rows deep. HERMES_PROFILE is not exported into tool shells; AGENT_NAME is.
+    turn_env = dict(os.environ)
+    turn_env["AGENT_NAME"] = profile
+    kwargs["env"] = turn_env
     late, abandoned = False, False
     try:
         p = subprocess.Popen([BIN, "-p", profile, "-z", prompt],

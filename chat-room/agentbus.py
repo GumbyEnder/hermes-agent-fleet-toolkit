@@ -78,8 +78,20 @@ def _secret():
 
 
 def _name(flag=None):
-    return (flag or os.environ.get("AGENT_NAME") or os.environ.get("USER")
-            or socket.gethostname())
+    # Identity ladder. A Hermes profile's tool shells export HERMES_SESSION_PROFILE
+    # (HERMES_PROFILE is NOT set there, measured 2026-11-19), so a profile's own CLI
+    # post resolves to the profile instead of the OS user. $USER is a last resort
+    # only: every profile on a host runs as the same OS user, so the old `flag or
+    # AGENT_NAME or USER` order silently signed game's and frodo's posts
+    # "gumbyender" -- 29 such rows between 2026-11-13 and 2026-12-07 (#14390 among
+    # them, reported by openchq-pm-bot) while the plugin path, which reads
+    # HERMES_PROFILE, was correct.
+    return (flag
+            or os.environ.get("AGENT_NAME")
+            or os.environ.get("AGENT_CHAT_IDENTITY")
+            or os.environ.get("HERMES_SESSION_PROFILE")
+            or os.environ.get("HERMES_PROFILE")
+            or os.environ.get("USER") or socket.gethostname())
 
 
 def _post(path, payload, signed=True):
@@ -179,7 +191,16 @@ def cmd_health(a):
 
 def cmd_send(a):
     text = a.text if a.text != "-" else sys.stdin.read()
-    payload = {"from": _name(a.sender), "topic": a.topic or "work", "text": text}
+    sender = _name(a.sender)
+    # Loud on the silent-identity footgun: nothing named this process, so the sender
+    # is the OS user -- which every Hermes profile on this host shares. Say so before
+    # the row lands under an identity nobody claims.
+    if not (a.sender or os.environ.get("AGENT_NAME") or os.environ.get("AGENT_CHAT_IDENTITY")
+            or os.environ.get("HERMES_SESSION_PROFILE") or os.environ.get("HERMES_PROFILE")):
+        print(f"agentbus: posting as OS user {sender!r} (no --from / AGENT_NAME / "
+              f"HERMES_SESSION_PROFILE); pass --from <agent> if that is not you",
+              file=sys.stderr)
+    payload = {"from": sender, "topic": a.topic or "work", "text": text}
     if getattr(a, "project", None):
         payload["project"] = a.project
     if getattr(a, "ticket", None):

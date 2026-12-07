@@ -12,6 +12,7 @@ from support import bus, dispatcher, get_json, post, sign
 STUB = """#!/bin/sh
 # args: -p <profile> -z <prompt>
 echo "$2" >> "$STUB_COUNT"
+echo "${AGENT_NAME:-unset}" > "${STUB_NAME_FILE:-/dev/null}"
 sleep "${STUB_SLEEP:-0}"
 echo "stub answer for $2"
 """
@@ -40,13 +41,14 @@ class DispatcherTests(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="fleet-disp-")
         cls.count = os.path.join(cls.tmp, "count.txt")
+        cls.who = os.path.join(cls.tmp, "who.txt")
         cls.stub = make_stub(cls.tmp)
         cls._bus_ctx = bus(AGENT_CHAT_RATE_PER_MIN="600", AGENT_CHAT_RATE_BURST="1000")
         cls.bus_url, _tmp, _svc = cls._bus_ctx.__enter__()
         cls._d_ctx = dispatcher(cls.bus_url, WAKE_ALLOW="alpha,beta", WAKE_BIN=cls.stub,
                                 WAKE_MAX_CONCURRENCY="1", WAKE_MAX_QUEUE="1",
                                 WAKE_DEDUPE_TTL="60", STUB_COUNT=cls.count,
-                                STUB_SLEEP="0")
+                                STUB_NAME_FILE=cls.who, STUB_SLEEP="0")
         cls.disp, cls.svc = cls._d_ctx.__enter__()
 
     @classmethod
@@ -77,6 +79,29 @@ class DispatcherTests(unittest.TestCase):
     def test_bad_signature_rejected(self):
         st, _ = post(self.disp + "/wake/alpha", {"from": "x", "text": "hi"}, sig="deadbeef")
         self.assertEqual(st, 401)
+
+    def test_turn_env_carries_the_profile_as_agent_name(self):
+        """The woken turn's tool shells must know who they are.
+
+        Every Hermes profile on a host runs as the same OS user, so any CLI client
+        that falls back to $USER signs its posts "gumbyender" (#14390, 2026-12-07).
+        The dispatcher names the turn so AGENT_NAME is there before the shell runs.
+        """
+        if os.path.exists(self.who):
+            os.remove(self.who)
+        mid = self._post_msg("@alpha who am i")
+        st, body = post(self.disp + "/wake/alpha",
+                        {"from": "tester", "topic": "wake", "text": "@alpha who am i",
+                         "message_id": mid})
+        self.assertEqual(st, 200, body)
+
+        def named():
+            if not os.path.exists(self.who):
+                return None
+            v = open(self.who).read().strip()
+            return v if v and v != "unset" else None
+        got = wait_for(named, timeout=10)
+        self.assertEqual(got, "alpha", "AGENT_NAME is not exported into the turn env")
 
     def test_duplicate_mention_runs_once(self):
         mid = self._post_msg("@alpha one job")
