@@ -36,6 +36,7 @@ import re
 import signal
 import socket
 import sqlite3
+import sys
 import threading
 import time
 import urllib.parse
@@ -57,6 +58,78 @@ SECRET = os.environ.get("AGENT_CHAT_SECRET", "")
 # fact instead of inferred from context (2026-11-17: 6488 read as frodo's).
 KEY_ID = os.environ.get("AGENT_CHAT_KEY_ID", "fleet-shared")
 KEY_FP = hashlib.sha256(SECRET.encode()).hexdigest()[:12] if SECRET else None
+
+# --- sender binding: the signature proves a NAME, not only a key -------------
+# Measured 2026-12-13: post 15991 claimed `openchq-pm-bot` and arrived on loopback
+# while all 1204 rows of that name came from 100.123.245.111 — the bus accepted it,
+# because possession of the one secret is all _signed_body() ever checked. Binding
+# gives every name its own key, K(name) = hmac_sha256(MASTER, "agent:"+name). The bus
+# derives the same values from the master it already holds, so a profile carrying
+# only its own K can sign only its own name, and a body signed with K(A) that claims
+# B is refused with 403. Rollout is the REQUIRE_PROJECT shape — off -> log (count
+# and print, never refuse) -> enforce — because 16 holders share the master today
+# and a bare flip would 403 the whole fleet at once. AGENT_CHAT_KEY_BINDING_LEGACY
+# names that may keep signing with the shared key while they migrate, and
+# AGENT_CHAT_NAMES adds names that never registered a webhook.
+BINDING = os.environ.get("AGENT_CHAT_KEY_BINDING", "off").strip().lower()
+BINDING_LEGACY = {s.strip() for s in
+                  (os.environ.get("AGENT_CHAT_KEY_BINDING_LEGACY") or "").split(",") if s.strip()}
+BINDING_NAMES = {s.strip() for s in
+                 (os.environ.get("AGENT_CHAT_NAMES") or "").split(",") if s.strip()}
+
+
+def derive_key(name):
+    """The per-agent signing key: same value on the bus and in that agent's secret file."""
+    return hmac_mod.new(SECRET.encode(), ("agent:" + name).encode(), hashlib.sha256).hexdigest()
+
+
+def key_fingerprint(key):
+    return hashlib.sha256(key.encode()).hexdigest()[:12]
+
+
+def known_names():
+    """Every name a derived key may exist for. Read per call: the agents table is a
+    webhook registry, not an identity registry, so it is one input, not the answer."""
+    names = set(SENDER_ALIASES.values()) | BINDING_NAMES
+    try:
+        with db() as c:
+            names |= {r[0] for r in c.execute("SELECT name FROM agents")}
+    except sqlite3.Error:
+        pass
+    return {n for n in names if n}
+
+
+def signer_of(raw, sig):
+    """(kind, who) — 'master' for the shared secret, 'agent' when the signature
+    verifies under K(who), (None, None) when it verifies under neither."""
+    if not sig:
+        return None, None
+    if hmac_mod.compare_digest(
+            sig, hmac_mod.new(SECRET.encode(), raw, hashlib.sha256).hexdigest()):
+        return "master", KEY_ID
+    for name in known_names():
+        if hmac_mod.compare_digest(
+                sig, hmac_mod.new(derive_key(name).encode(), raw, hashlib.sha256).hexdigest()):
+            return "agent", name
+    return None, None
+
+
+def binding_verdict(kind, who, claimed):
+    """(provenance_key_id, violation). `violation` is a sentence when the signature
+    does not prove the name the body claims; None when it does, or when the body
+    claims no name at all (internal writes and read cursors)."""
+    if not claimed:
+        return who, None
+    name = canon_sender(claimed)
+    if kind == "agent":
+        if who == name:
+            return who, None
+        return who, "signed with %r's key but claims %r" % (who, name)
+    if BINDING == "enforce" and name not in BINDING_LEGACY:
+        return who, "the shared key cannot prove %r" % name
+    return who, None
+
+
 BIND_HOST = os.environ.get("AGENT_CHAT_BIND", "")      # extra bind address, e.g. a VPN IP
 PORT = int(os.environ.get("AGENT_CHAT_PORT", "8090"))
 MAX_BODY = int(os.environ.get("AGENT_CHAT_MAX_BYTES", "65536"))
@@ -2626,6 +2699,10 @@ def watchdog_loop():
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "agent-chat/2"
+    # Provenance defaults for the unsigned (page-token) path; _signed_body() replaces
+    # these with the key that actually signed before the row is written.
+    _key_id = KEY_ID
+    _key_fp = KEY_FP
 
     # -- plumbing --
     def _json(self, obj, code=200, headers=None):
@@ -2669,16 +2746,32 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "bus secret not configured"}, 500)
             return None, "secret"
         sig = self.headers.get("X-Signature", "")
-        want = hmac_mod.new(SECRET.encode(), raw, hashlib.sha256).hexdigest()
-        if not sig or not hmac_mod.compare_digest(sig, want):
+        kind, who = signer_of(raw, sig)
+        if kind is None:
             _counters["rejected_sig"] += 1
             self._json({"error": "bad signature"}, 401)
             return None, "sig"
         try:
-            return json.loads(raw or b"{}"), None
+            body = json.loads(raw or b"{}")
         except Exception:  # noqa: BLE001
             self._json({"error": "bad json"}, 400)
             return None, "json"
+        # Provenance is the key that actually signed, and the name it proves is
+        # checked against the name the body claims. A row must never say
+        # `fleet-shared` when a per-agent key signed it, or the next "who posted
+        # that?" has to be answered from context again.
+        claimed = body.get("from") if isinstance(body, dict) else None
+        prov, violation = binding_verdict(kind, who, claimed)
+        self._key_id = prov
+        self._key_fp = key_fingerprint(derive_key(prov)) if kind == "agent" else KEY_FP
+        if violation:
+            _counters["binding_violation"] = _counters.get("binding_violation", 0) + 1
+            if BINDING == "enforce":
+                _counters["rejected_binding"] = _counters.get("rejected_binding", 0) + 1
+                self._json({"error": "sender does not match signing key: " + violation}, 403)
+                return None, "binding"
+            print("binding(log): " + violation, flush=True)
+        return body, None
 
     # -- GET --
     def do_GET(self):
@@ -2691,6 +2784,7 @@ class Handler(BaseHTTPRequestHandler):
                 a = c.execute("SELECT COUNT(*) FROM agents").fetchone()[0]
             self._json({"status": "ok", "port": PORT, "messages": n, "agents": a,
                         "active_polls": _active_polls,
+                        "key_binding": BINDING,
                         "uptime_s": round(time.time() - START, 1),
                         "telemetry_topics": sorted(TELEMETRY_TOPICS),
                         "fts": _fts, "ts": time.time()})
@@ -3065,7 +3159,7 @@ class Handler(BaseHTTPRequestHandler):
                 if task.get("outcome"):
                     body += f" — {task['outcome']}"
                 posted, _ = store(sender, task["topic"] or "work", body, "outcome",
-                                  task.get("root_id"), key_id=KEY_ID, key_fp=KEY_FP,
+                                  task.get("root_id"), key_id=self._key_id, key_fp=self._key_fp,
                                   peer_addr=(self.client_address[0]
                                              if self.client_address else None),
                                   project=task.get("project"), ticket=task.get("ticket"),
@@ -3177,7 +3271,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "project required (e.g. project=chat-room)"}, 400)
             return
         mid, mts = store(sender, topic, text, kind, parent,
-                         key_id=KEY_ID, key_fp=KEY_FP,
+                         key_id=self._key_id, key_fp=self._key_fp,
                          peer_addr=(self.client_address[0]
                                     if self.client_address else None),
                          data=data_text, project=project, ticket=ticket)
@@ -3245,7 +3339,7 @@ class Handler(BaseHTTPRequestHandler):
             base["supersedes"] = target
             body = (f"[amendment to #{target}] " + text)
             mid, mts = store(sender, row[3], body, "amendment", row[6],
-                             key_id=KEY_ID, key_fp=KEY_FP,
+                             key_id=self._key_id, key_fp=self._key_fp,
                              peer_addr=(self.client_address[0]
                                         if self.client_address else None),
                              project=row[8], ticket=row[9],
@@ -3265,7 +3359,7 @@ class Handler(BaseHTTPRequestHandler):
             data = {"task": task["id"], "ref": task.get("ref"),
                     "owner": task.get("owner"), "state": "open"}
             mid, mts = store(sender, task["topic"] or "work", body, "task", None,
-                             key_id=KEY_ID, key_fp=KEY_FP,
+                             key_id=self._key_id, key_fp=self._key_fp,
                              peer_addr=(self.client_address[0]
                                         if self.client_address else None),
                              project=task.get("project"), ticket=task.get("ticket"),
@@ -3299,7 +3393,7 @@ class Handler(BaseHTTPRequestHandler):
             if task.get("evidence"):
                 body += f"\nevidence: {task['evidence']}"
             posted, _ = store(sender, task["topic"] or "work", body, "outcome",
-                              task.get("root_id"), key_id=KEY_ID, key_fp=KEY_FP,
+                              task.get("root_id"), key_id=self._key_id, key_fp=self._key_fp,
                               peer_addr=(self.client_address[0]
                                          if self.client_address else None),
                               project=task.get("project"), ticket=task.get("ticket"),
@@ -3349,6 +3443,13 @@ def _valid_parent(raw):
 def main():
     if not SECRET:
         raise SystemExit("AGENT_CHAT_SECRET not set — refusing to start open")
+    # Distribution: `bus.py --derive-key frodo game ...` prints K(name) per line so a
+    # profile's secret file can hold its own key instead of the shared master. The
+    # master stays where it already is (the bus, the derive host); nothing else prints.
+    if len(sys.argv) > 1 and sys.argv[1] == "--derive-key":
+        for n in sys.argv[2:]:
+            print("%s %s" % (n, derive_key(n)))
+        return
     migrate()
     servers = [ThreadingHTTPServer(("127.0.0.1", PORT), Handler)]
     print(f"agent-chat bus on http://127.0.0.1:{PORT} db={DB_PATH} fts={_fts}", flush=True)
