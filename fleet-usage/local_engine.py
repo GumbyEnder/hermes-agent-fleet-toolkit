@@ -38,14 +38,37 @@ import urllib.request
 from pathlib import Path
 
 HOME = Path(os.path.expanduser("~"))
+
+
+def _env_file_value(key):
+    """Read KEY=value from ~/.config/hermes-fleet/env so an ad-hoc run behaves like the unit.
+
+    The systemd service gets these through EnvironmentFile; a manual `python3 local_engine.py`
+    would otherwise silently fall back to loopback defaults and fail against a remote engine.
+    """
+    try:
+        for line in (HOME / ".config/hermes-fleet/env").read_text().splitlines():
+            line = line.strip()
+            if line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == key:
+                return v.strip()
+    except OSError:
+        return None
+    return None
+
+
+def _cfg(key, default):
+    return os.environ.get(key) or _env_file_value(key) or default
 OUT_DIR = Path(os.environ.get("LOCAL_ENGINE_DIR") or (HOME / "agents/agent-usage"))
 DB = OUT_DIR / "local_tokens.db"
 JSON_OUT = OUT_DIR / "local_engine.json"
 # Keep the public default loopback; the real tailnet address lives in the host env file.
-METRICS_URL = os.environ.get("LOCAL_ENGINE_METRICS", "http://127.0.0.1:8084/metrics")
-SSH_HOST = os.environ.get("LOCAL_ENGINE_SSH", "dellt2")
-TARIFF = float(os.environ.get("LOCAL_TARIFF_USD_PER_KWH", "0.1592"))  # Duke Energy FL, 2026
-FALLBACK_WATTS = float(os.environ.get("LOCAL_ENGINE_WATTS", "420"))  # only until measured
+METRICS_URL = _cfg("LOCAL_ENGINE_METRICS", "http://127.0.0.1:8084/metrics")
+SSH_HOST = _cfg("LOCAL_ENGINE_SSH", "dellt2")
+TARIFF = float(_cfg("LOCAL_TARIFF_USD_PER_KWH", "0.1592"))  # Duke Energy FL, 2026
+FALLBACK_WATTS = float(_cfg("LOCAL_ENGINE_WATTS", "420"))  # only until measured
 # What counts as local inference for cost purposes (any locally-served model family).
 LOCAL_MODELS = ("qwen4", "qwen", "gguf", "ornith", "cydonia", "gemma")
 # What can be reconciled against THIS engine: only rows its own counters could have produced.
