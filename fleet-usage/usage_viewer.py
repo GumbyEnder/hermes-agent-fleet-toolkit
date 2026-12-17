@@ -14,6 +14,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DATA = os.environ.get("USAGE_JSON") or str(
     __import__("pathlib").Path.home() / ".local/share/agent-usage/usage.json")
+# Ground-truth counters for the local xe-serve engine (written by local_engine.py).
+LOCAL_JSON = os.environ.get("LOCAL_ENGINE_JSON") or str(
+    __import__("pathlib").Path(DATA).with_name("local_engine.json"))
 BIND = os.environ.get("USAGE_BIND", "127.0.0.1")
 PORT = int(os.environ.get("USAGE_PORT", "8091"))
 
@@ -42,6 +45,11 @@ h2{font-size:1.05rem;color:var(--good);margin:24px 0 8px}
 <div class="cards" id="cards"></div>
 <h2>By agent (profile)</h2><table id="tp"></table>
 <h2>By model</h2><table id="tm"></table>
+<h2>Local engine &mdash; Dell Qwen4 (measured, not estimated)</h2>
+<div class="sub" id="localsub" style="margin:-2px 0 10px">engine counters from xe-serve /metrics + energy from
+GPU/CPU counters &middot; covers every client including benchmarks, not just Hermes</div>
+<div class="cards" id="lcards"></div>
+<table id="lt"></table>
 <div class="updated" id="upd"></div>
 </div>
 <script>
@@ -64,9 +72,36 @@ function render(){
  document.getElementById('tm').innerHTML='<tr><th>Model</th><th>Sessions</th><th>Input</th><th>Output</th><th>Est. cost</th></tr>'+
   mo.map(([m,b])=>`<tr><td>${esc(m)}</td><td>${b.sessions}</td><td>${fmt(b.input)}<div class="bar"><i style="width:${100*b.input/mmx}%"></i></div></td><td>${fmt(b.output)}</td><td>${fmtc(b.est_cost)}</td></tr>`).join('');
  document.getElementById('upd').textContent='Collected '+new Date(data.generated*1000).toLocaleString();
+ renderLocal();
 }
+let loc=null;
+function renderLocal(){
+ if(!loc||!loc.windows)return;
+ const w=loc.windows[win]||loc.windows['24h']||loc.windows['all'];
+ if(!w){document.getElementById('lcards').innerHTML='<div class="card"><div class="num">&mdash;</div><div class="lbl">need 2 samples</div></div>';return;}
+ const H=w.hermes||{};
+ const cards=[
+  ['Generated tokens',fmt(w.generation)],
+  ['Prompt tokens',fmt(w.prompt)],
+  ['Cache-hit prompt',fmt(w.cached)],
+  ['Measured $/1M gen',w.usd_per_mtok_generated==null?'&mdash;':'$'+w.usd_per_mtok_generated.toFixed(3)],
+  ['Electricity',(w.usd==null?'&mdash;':(w.energy_measured?'$':'~$')+w.usd.toFixed(3))],
+  ['Avg load',w.avg_watts+' W'],
+  ['Hermes coverage',w.hermes_coverage_pct==null?'&mdash;':w.hermes_coverage_pct+'%'],
+ ];
+ document.getElementById('lcards').innerHTML=cards.map(([l,v])=>`<div class="card"><div class="num">${v}</div><div class="lbl">${l}</div></div>`).join('');
+ const lt=loc.lifetime||{};
+ document.getElementById('lt').innerHTML='<tr><th>Scope</th><th>Prompt</th><th>Cached</th><th>Prefill</th><th>Generated</th><th>Hermes rows</th><th>Unattributed in / out</th></tr>'+
+  `<tr><td>Since engine start${lt.engine_start?' ('+esc(lt.engine_start)+')':''}</td><td>${fmt(lt.prompt||0)}</td><td>${fmt(lt.cached||0)}</td><td>${fmt(lt.prefill||0)}</td><td>${fmt(lt.generation||0)}</td><td>&mdash;</td><td>&mdash;</td></tr>`+
+  `<tr><td>${esc(win)} window</td><td>${fmt(w.prompt)}</td><td>${fmt(w.cached)}</td><td>${fmt(w.prefill)}</td><td>${fmt(w.generation)}</td>`+
+  `<td>${w.hermes?fmt(H['in'])+' in (+'+fmt(H.cache)+' cache) / '+fmt(H.out)+' out':'&mdash;'}</td>`+
+  `<td>${w.unattributed_input==null?'&mdash;':fmt(w.unattributed_input)+' / '+fmt(w.unattributed_output)}</td></tr>`+
+  (w.hermes_overshoot_note?`<tr><td colspan="7" style="color:var(--muted);font-size:.82rem">${esc(w.hermes_overshoot_note)}</td></tr>`:'');
+}
+fetch('/api/local').then(r=>r.json()).then(d=>{loc=d;renderLocal()}).catch(()=>{});
 document.querySelectorAll('.tabs button').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));b.classList.add('active');win=b.dataset.w;render()}));
 fetch('/api/usage').then(r=>r.json()).then(d=>{data=d;render()});setInterval(()=>fetch('/api/usage').then(r=>r.json()).then(d=>{data=d;render()}),60000);
+setInterval(()=>fetch('/api/local').then(r=>r.json()).then(d=>{loc=d;renderLocal()}).catch(()=>{}),60000);
 </script></body></html>"""
 
 
@@ -121,6 +156,10 @@ class H(BaseHTTPRequestHandler):
         elif path == "/api/usage":
             body = open(DATA, "rb").read() if os.path.exists(DATA) else b'{"windows":{}}'
             self._send(body, "application/json")
+        elif path == "/api/local":
+            body = (open(LOCAL_JSON, "rb").read() if os.path.exists(LOCAL_JSON)
+                    else b'{"windows":{},"lifetime":null}')
+            self._send(body, "application/json")
         elif path == "/api/export.csv":
             self._send(self._csv(), "text/csv; charset=utf-8")
         elif path == "/metrics":
@@ -166,6 +205,20 @@ class H(BaseHTTPRequestHandler):
             for k in ("sessions", "input", "output", "cache_read", "reasoning",
                       "est_cost", "billable_cost", "included_cost"):
                 lines.append(f'fleet_usage_{k}{{window="{win}"}} {t.get(k, 0)}')
+        # local engine ground truth (prompt/generated tokens, measured energy, coverage)
+        try:
+            lo = json.loads(open(LOCAL_JSON, "rb").read() or b"{}")
+        except (OSError, ValueError):
+            lo = {}
+        for win, wd in (lo.get("windows") or {}).items():
+            if not wd:
+                continue
+            for k in ("generation", "prompt", "cached", "prefill", "usd", "kwh", "avg_watts",
+                      "unattributed_input", "unattributed_output", "hermes_coverage_pct"):
+                lines.append(f'fleet_local_{k}{{window="{win}"}} {wd.get(k) or 0}')
+        lit = lo.get("lifetime") or {}
+        for k in ("prompt", "prefill", "generation"):
+            lines.append(f'fleet_local_lifetime_{k} {lit.get(k) or 0}')
         anomaly = (d.get("anomaly") or {}).get("active")
         lines += ["# TYPE fleet_usage_anomaly_active gauge",
                   f"fleet_usage_anomaly_active {1 if anomaly else 0}"]
